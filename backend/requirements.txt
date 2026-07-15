@@ -1,0 +1,9 @@
+flask==3.0.3
+flask-socketio==5.3.6
+flask-cors==4.0.0
+kiteconnect==5.0.1
+python-dotenv==1.0.1
+eventlet==0.36.1
+requests==2.32.3
+tzdata==2026.3
+pytz==2026.2
