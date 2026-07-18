@@ -50,6 +50,10 @@ logger = logging.getLogger(__name__)
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "optionkings-secret-2024")
 
+# Frontend origin — set FRONTEND_URL env var on server (e.g. https://optionkings.in)
+# Falls back to localhost for local development.
+FRONTEND_URL = os.environ.get("FRONTEND_URL", "http://localhost:5173")
+
 CORS(app, origins="*")
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")
 
@@ -159,16 +163,16 @@ def auth_callback():
     status = request.args.get("status", "")
 
     if status != "success" or not request_token:
-        return redirect("http://localhost:5173/?auth=failed")
+        return redirect(f"{FRONTEND_URL}/?auth=failed")
 
     try:
         data = km.exchange_token(request_token)
         km.load_prev_oi_baseline()
         logger.info("[Auth] Login successful.")
-        return redirect(f"http://localhost:5173/?auth=success")
+        return redirect(f"{FRONTEND_URL}/?auth=success")
     except Exception as e:
         logger.error(f"[Auth] Token exchange failed: {e}")
-        return redirect(f"http://localhost:5173/?auth=failed&reason={str(e)}")
+        return redirect(f"{FRONTEND_URL}/?auth=failed&reason={str(e)}")
 
 
 @app.route("/api/auth/set-token", methods=["POST"])

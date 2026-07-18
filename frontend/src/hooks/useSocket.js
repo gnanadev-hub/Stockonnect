@@ -1,7 +1,9 @@
 import { io } from 'socket.io-client';
 import { useState, useEffect, useRef, useCallback } from 'react';
 
-const SOCKET_URL = 'http://localhost:5000';
+// Dynamically resolve to the same host/port the page was served from.
+// This works on localhost, LAN IPs, and production domains alike.
+const SOCKET_URL = window.location.origin;
 
 export function useSocket() {
   const [connected, setConnected] = useState(false);
