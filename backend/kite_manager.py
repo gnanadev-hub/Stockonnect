@@ -10,6 +10,7 @@ kite_manager.py — All KiteConnect logic:
 import os
 import csv
 import io
+import queue
 import threading
 import time
 import logging
@@ -61,9 +62,12 @@ _on_tick_callbacks: list = []
 def init_kite(access_token: str) -> KiteConnect:
     """Create a KiteConnect instance with the given access token."""
     global _kite
-    _kite = KiteConnect(api_key=config.API_KEY)
+    _kite = KiteConnect(
+        api_key=config.API_KEY,
+        pool={"pool_connections": 50, "pool_maxsize": 50}
+    )
     _kite.set_access_token(access_token)
-    logger.info("[Kite] Session initialised.")
+    logger.info("[Kite] Session initialised with connection pool of 50.")
     return _kite
 
 
@@ -422,14 +426,16 @@ def load_prev_oi_baseline():
     Load previous-trading-day OI from DB into memory.
     Correctly skips weekends AND NSE holidays when finding 'yesterday'.
     """
-    global _prev_oi, _prev_trading_day
+    global _prev_oi, _prev_trading_day, _syncing_tokens
     prev_td = market_utils.get_prev_trading_day(date.today())
     _prev_trading_day = prev_td.isoformat()
     _prev_oi = db.get_all_prev_day_oi(_prev_trading_day)
+    with _sync_lock:
+        _syncing_tokens.clear()
     logger.info(
         f"[OI] Loaded prev-day OI baseline: {_prev_trading_day} "
-        f"({len(_prev_oi)} instruments). "
-        f"Market today is {'a trading day' if market_utils.is_trading_day(date.today()) else 'a holiday/weekend'}."
+        f"({len(_prev_oi)} instruments). Sync tracking state cleared."
+        f" Market today is {'a trading day' if market_utils.is_trading_day(date.today()) else 'a holiday/weekend'}."
     )
 
 
@@ -446,38 +452,35 @@ def get_oi_change(token: int, current_oi: int) -> int:
 
 _syncing_tokens: set = set()
 _sync_lock = threading.Lock()
+_sync_queue = queue.Queue()
+_sync_worker_thread: threading.Thread | None = None
+_sync_worker_lock = threading.Lock()
 
-def fetch_missing_baselines_async(missing_tokens_and_symbols: list[tuple[int, str]]):
-    """
-    Launch a background thread to fetch previous-day close OI from Kite historical data
-    for tokens not present in local SQLite.
-    """
-    def _worker():
-        global _prev_oi
-        if not _kite:
-            return
-        
+def _sync_worker():
+    global _prev_oi
+    logger.info("[OI Sync Worker] Background worker thread started.")
+    
+    # Enforce safe space of 0.5s between calls to stay under historical limit of 3 reqs/sec
+    RATE_LIMIT_DELAY = 0.5
+    
+    while True:
+        try:
+            token, symbol = _sync_queue.get()
+        except Exception:
+            break
+            
         prev_date_str = _prev_trading_day
-        if not prev_date_str:
-            return
+        if not prev_date_str or not _kite:
+            _sync_queue.task_done()
+            continue
+            
+        max_retries = 5
+        retry_delay = 1.0
+        success = False
         
-        # Filter out already syncing tokens
-        to_sync = []
-        with _sync_lock:
-            for token, sym in missing_tokens_and_symbols:
-                if token not in _syncing_tokens:
-                    _syncing_tokens.add(token)
-                    to_sync.append((token, sym))
-        
-        if not to_sync:
-            return
-
-        logger.info(f"[OI Sync] Fetching missing baselines for {len(to_sync)} tokens for trading day {prev_date_str}...")
-        
-        count = 0
-        for token, symbol in to_sync:
+        for attempt in range(max_retries):
+            time.sleep(RATE_LIMIT_DELAY)
             try:
-                # Query daily historical bar for the previous trading day
                 records = _kite.historical_data(
                     instrument_token=token,
                     from_date=prev_date_str,
@@ -501,10 +504,8 @@ def fetch_missing_baselines_async(missing_tokens_and_symbols: list[tuple[int, st
                         close_price=close_val
                     )
                     _prev_oi[token] = oi_val
-                    count += 1
-                    logger.debug(f"[OI Sync] Synced {symbol} ({token}): OI={oi_val}")
+                    logger.info(f"[OI Sync Worker] Synced {symbol} ({token}): OI={oi_val}")
                 else:
-                    # Record a baseline of 0 so we don't repeat the lookup
                     db.save_eod_oi(
                         trade_date=prev_date_str,
                         instrument_token=token,
@@ -514,24 +515,69 @@ def fetch_missing_baselines_async(missing_tokens_and_symbols: list[tuple[int, st
                         close_price=0.0
                     )
                     _prev_oi[token] = 0
-                time.sleep(0.1)  # safe rate-limit spacing
+                    logger.info(f"[OI Sync Worker] Synced {symbol} ({token}): No records returned, default to 0")
+                success = True
+                break
             except Exception as e:
-                logger.warning(f"[OI Sync] Failed to fetch daily candle for {symbol} ({token}): {e}. Fallback to 0.")
-                # Mark as 0 to prevent continuous lookup retries on permission error
-                _prev_oi[token] = 0
-                db.save_eod_oi(
-                    trade_date=prev_date_str,
-                    instrument_token=token,
-                    tradingsymbol=symbol,
-                    oi=0,
-                    volume=0,
-                    close_price=0.0
-                )
+                err_msg = str(e).lower()
+                is_429 = "429" in err_msg or "too many requests" in err_msg
+                if is_429:
+                    logger.warning(
+                        f"[OI Sync Worker] Rate limit (429) hit for {symbol} ({token}) on attempt {attempt+1}/{max_retries}."
+                        f" Retrying in {retry_delay}s..."
+                    )
+                    time.sleep(retry_delay)
+                    retry_delay *= 2.0
+                else:
+                    logger.error(f"[OI Sync Worker] Non-retryable error for {symbol} ({token}): {e}")
+                    break
+                    
+        if not success:
+            logger.warning(f"[OI Sync Worker] Failed to fetch baseline for {symbol} ({token}) after max retries. Fallback to 0.")
+            db.save_eod_oi(
+                trade_date=prev_date_str,
+                instrument_token=token,
+                tradingsymbol=symbol,
+                oi=0,
+                volume=0,
+                close_price=0.0
+            )
+            _prev_oi[token] = 0
+            
+        _sync_queue.task_done()
 
-        if count:
-            logger.info(f"[OI Sync] Synced {count} baselines from historical API.")
 
-    threading.Thread(target=_worker, daemon=True).start()
+def fetch_missing_baselines_async(missing_tokens_and_symbols: list[tuple[int, str]]):
+    """
+    Queue requests to fetch previous-day close OI from Kite historical data
+    for tokens not present in local SQLite. Spawns the single queue consumer thread if not running.
+    """
+    global _sync_worker_thread
+    if not _kite:
+        return
+    
+    prev_date_str = _prev_trading_day
+    if not prev_date_str:
+        return
+        
+    to_queue = []
+    with _sync_lock:
+        for token, sym in missing_tokens_and_symbols:
+            if token not in _syncing_tokens:
+                _syncing_tokens.add(token)
+                to_queue.append((token, sym))
+                
+    if not to_queue:
+        return
+        
+    logger.info(f"[OI Sync] Queueing {len(to_queue)} tokens for baseline sync (Queue size: {_sync_queue.qsize() + len(to_queue)})...")
+    for item in to_queue:
+        _sync_queue.put(item)
+        
+    with _sync_worker_lock:
+        if _sync_worker_thread is None or not _sync_worker_thread.is_alive():
+            _sync_worker_thread = threading.Thread(target=_sync_worker, daemon=True)
+            _sync_worker_thread.start()
 
 
 # ─── EOD Snapshot ────────────────────────────────────────────────────────────
@@ -600,14 +646,15 @@ def build_chain(symbol: str, expiry: str | None = None, spot: float | None = Non
         tokens = [inst["instrument_token"] for inst in atm_instruments]
         update_subscriptions(tokens, new_instruments=atm_instruments)
 
-    # Identify missing baselines to sync on demand
-    missing = []
-    for inst in atm_instruments:
-        token = inst["instrument_token"]
-        if token not in _prev_oi:
-            missing.append((token, inst["tradingsymbol"]))
-    if missing and _kite:
-        fetch_missing_baselines_async(missing)
+    # Identify missing baselines to sync on demand (only if updating active user subscriptions)
+    if update_subs and _kite:
+        missing = []
+        for inst in atm_instruments:
+            token = inst["instrument_token"]
+            if token not in _prev_oi:
+                missing.append((token, inst["tradingsymbol"]))
+        if missing:
+            fetch_missing_baselines_async(missing)
 
     # Determine ATM strike
     step = _get_strike_step(symbol, instruments)
