@@ -189,11 +189,24 @@ def load_instruments(symbol: str, expiry: str | None = None) -> tuple[list[dict]
     except Exception:
         sorted_expiries = sorted(cached_expiries)
 
-    # Nearest expiry as default
-    nearest_expiry = expiry or (sorted_expiries[0] if sorted_expiries else None)
+    # Filter out expiries that have already passed (date strictly before today)
+    today_date = date.today()
+    future_expiries = [
+        e for e in sorted_expiries
+        if datetime.strptime(e, "%Y-%m-%d").date() >= today_date
+    ]
+
+    # Use filtered list for display; fall back to full list only if everything expired
+    display_expiries = future_expiries if future_expiries else sorted_expiries
+
+    # Nearest expiry as default (first upcoming, not first historical)
+    if expiry:
+        nearest_expiry = expiry
+    else:
+        nearest_expiry = display_expiries[0] if display_expiries else None
 
     instruments = db.get_cached_instruments(today, symbol, nearest_expiry) if nearest_expiry else []
-    return instruments, sorted_expiries
+    return instruments, display_expiries
 
 
 # ─── ATM Strike Selection ─────────────────────────────────────────────────────
